@@ -1,8 +1,5 @@
 import os
-import re
-import uuid
 
-from django.conf import settings
 from django.core.files.storage import default_storage
 from django.shortcuts import get_object_or_404
 from PIL import Image
@@ -14,6 +11,13 @@ from rest_framework.views import APIView
 from apps.accounts.permissions import IsEditorOrAdmin, PublicReadEditorWrite
 from apps.media_library.models import MediaAsset, MediaKind, MediaStorageProvider
 from apps.media_library.serializers import MediaAssetSerializer
+from apps.media_library.storage import (
+    build_public_media_url,
+    build_storage_key,
+    create_presigned_put_upload,
+    is_s3_storage_enabled,
+    resolve_content_type,
+)
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.svg'}
 VIDEO_EXTS = {'.mp4', '.webm', '.ogg', '.mov'}
@@ -26,15 +30,8 @@ MAX_BYTES_BY_KIND = {
 }
 
 
-def _sanitize_filename(name: str) -> str:
-    base, ext = os.path.splitext(os.path.basename(name or 'upload'))
-    safe_base = re.sub(r'[^a-zA-Z0-9_-]+', '-', base).strip('-')[:60] or 'asset'
-    safe_ext = re.sub(r'[^a-zA-Z0-9.]+', '', ext.lower())[:12]
-    return f'{safe_base}-{uuid.uuid4().hex[:8]}{safe_ext}'
-
-
 def _detect_kind(file_name: str, content_type: str, requested_kind: str | None) -> str | None:
-    ext = os.path.splitext(file_name.lower())[1]
+    ext = os.path.splitext((file_name or '').lower())[1]
     ctype = (content_type or '').lower()
     if requested_kind == MediaKind.FONT or ext in FONT_EXTS or 'font' in ctype:
         return MediaKind.FONT if ext in FONT_EXTS else None
@@ -45,14 +42,19 @@ def _detect_kind(file_name: str, content_type: str, requested_kind: str | None) 
     return None
 
 
-def _build_public_url(saved_path: str, request) -> str:
-    raw_url = default_storage.url(saved_path)
-    if raw_url.startswith('http://') or raw_url.startswith('https://'):
-        return raw_url
-    base = getattr(settings, 'PUBLIC_API_BASE_URL', '').rstrip('/')
-    if base:
-        return f'{base}{raw_url}'
-    return request.build_absolute_uri(raw_url)
+def _default_alt_text(file_name: str, raw_alt: str = '') -> str:
+    return (
+        (raw_alt or '').strip()
+        or os.path.splitext(os.path.basename(file_name or ''))[0]
+        .replace('-', ' ')
+        .replace('_', ' ')
+        .strip()
+        or 'Uploaded media asset'
+    )
+
+
+def _current_storage_provider() -> str:
+    return MediaStorageProvider.CDN if is_s3_storage_enabled() else MediaStorageProvider.LOCAL
 
 
 class MediaListCreateView(APIView):
@@ -87,13 +89,14 @@ class MediaUploadView(APIView):
             )
 
         requested_kind = (request.data.get('kind') or '').strip().lower() or None
-        kind = _detect_kind(uploaded.name, getattr(uploaded, 'content_type', ''), requested_kind)
+        raw_ctype = getattr(uploaded, 'content_type', '') or ''
+        kind = _detect_kind(uploaded.name, raw_ctype, requested_kind)
         if kind is None:
             return Response(
                 {
                     'detail': (
                         f'Unsupported file type "{uploaded.name}". '
-                        'Allowed: PNG/JPG/WebP/GIF/AVIF/SVG images, MP4/WebM/OGG videos, '
+                        'Allowed: PNG/JPG/WebP/GIF/AVIF/SVG images, MP4/WebM/OGG/MOV videos, '
                         'or WOFF2/WOFF/TTF/OTF fonts.'
                     )
                 },
@@ -119,20 +122,16 @@ class MediaUploadView(APIView):
             except Exception:
                 uploaded.seek(0)
 
-        folder = {'image': 'images', 'video': 'videos', 'font': 'fonts'}[kind]
-        storage_key = f'uploads/{folder}/{_sanitize_filename(uploaded.name)}'
-        saved_path = default_storage.save(storage_key, uploaded)
-        public_url = _build_public_url(saved_path, request)
+        resolved_ctype = resolve_content_type(uploaded.name, raw_ctype)
+        uploaded.content_type = resolved_ctype
 
-        alt_text = (
-            (request.data.get('alt') or request.data.get('name') or '').strip()
-            or os.path.splitext(uploaded.name)[0].replace('-', ' ').replace('_', ' ').strip()
-            or 'Uploaded media asset'
-        )
-        storage_provider = (
-            MediaStorageProvider.CDN
-            if getattr(settings, 'STORAGE_BACKEND', 'local') == 's3'
-            else MediaStorageProvider.CDN
+        storage_key = build_storage_key(kind, uploaded.name)
+        saved_path = default_storage.save(storage_key, uploaded)
+        public_url = build_public_media_url(saved_path, request)
+
+        alt_text = _default_alt_text(
+            uploaded.name,
+            request.data.get('alt') or request.data.get('name') or '',
         )
 
         asset = MediaAsset.objects.create(
@@ -141,11 +140,138 @@ class MediaUploadView(APIView):
             width=width,
             height=height,
             kind=kind,
-            mime_type=getattr(uploaded, 'content_type', '') or '',
+            mime_type=resolved_ctype,
             file_name=uploaded.name,
             size_bytes=uploaded.size,
-            storage_provider=storage_provider,
+            storage_provider=_current_storage_provider(),
             cdn_key=saved_path,
+        )
+        return Response(MediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
+
+
+class MediaPresignView(APIView):
+    """Issue a short-lived S3 presigned PUT URL for direct browser uploads."""
+
+    permission_classes = [IsEditorOrAdmin]
+
+    def post(self, request):
+        file_name = (request.data.get('file_name') or '').strip()
+        if not file_name:
+            return Response(
+                {'detail': 'fileName is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_ctype = (request.data.get('content_type') or request.data.get('mime_type') or '').strip()
+        requested_kind = (request.data.get('kind') or '').strip().lower() or None
+        kind = _detect_kind(file_name, raw_ctype, requested_kind)
+        if kind is None:
+            return Response(
+                {
+                    'detail': (
+                        f'Unsupported file type "{file_name}". '
+                        'Allowed: PNG/JPG/WebP/GIF/AVIF/SVG images, MP4/WebM/OGG/MOV videos, '
+                        'or WOFF2/WOFF/TTF/OTF fonts.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        size_bytes = request.data.get('size_bytes')
+        if size_bytes is not None:
+            try:
+                size_int = int(size_bytes)
+            except (TypeError, ValueError):
+                return Response(
+                    {'detail': 'sizeBytes must be a valid integer.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if size_int <= 0:
+                return Response(
+                    {'detail': 'sizeBytes must be greater than zero.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            max_bytes = MAX_BYTES_BY_KIND[kind]
+            if size_int > max_bytes:
+                limit_mb = max_bytes // (1024 * 1024)
+                return Response(
+                    {'detail': f'File exceeds the {limit_mb} MB limit for {kind} uploads.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if not is_s3_storage_enabled():
+            return Response(
+                {
+                    'mode': 'direct',
+                    'method': 'POST',
+                    'uploadUrl': '/api/media/upload',
+                    'kind': kind,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        content_type = resolve_content_type(file_name, raw_ctype)
+        storage_key = build_storage_key(kind, file_name)
+        try:
+            payload = create_presigned_put_upload(storage_key, content_type)
+        except Exception as exc:
+            return Response(
+                {'detail': f'Could not generate S3 upload URL: {exc}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        payload['kind'] = kind
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class MediaCompleteView(APIView):
+    """Finalize a direct-to-S3 presigned upload by registering the MediaAsset row."""
+
+    permission_classes = [IsEditorOrAdmin]
+
+    def post(self, request):
+        cdn_key = (request.data.get('cdn_key') or '').strip().lstrip('/')
+        if not cdn_key or not cdn_key.startswith('uploads/') or '..' in cdn_key:
+            return Response(
+                {'detail': 'Invalid cdnKey. Expected a key under uploads/.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not default_storage.exists(cdn_key):
+            return Response(
+                {'detail': f'Uploaded object "{cdn_key}" was not found in storage.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        file_name = (request.data.get('file_name') or os.path.basename(cdn_key)).strip()
+        raw_ctype = (request.data.get('mime_type') or request.data.get('content_type') or '').strip()
+        requested_kind = (request.data.get('kind') or '').strip().lower() or None
+        kind = _detect_kind(file_name, raw_ctype, requested_kind)
+        if kind is None:
+            return Response(
+                {'detail': f'Unsupported media file "{file_name}".'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        size_bytes = request.data.get('size_bytes')
+        if size_bytes is None:
+            try:
+                size_bytes = default_storage.size(cdn_key)
+            except Exception:
+                size_bytes = None
+
+        asset = MediaAsset.objects.create(
+            url=build_public_media_url(cdn_key, request),
+            alt=_default_alt_text(file_name, request.data.get('alt') or ''),
+            width=request.data.get('width') or None,
+            height=request.data.get('height') or None,
+            kind=kind,
+            mime_type=resolve_content_type(file_name, raw_ctype),
+            file_name=file_name,
+            size_bytes=size_bytes,
+            storage_provider=_current_storage_provider(),
+            cdn_key=cdn_key,
+            poster_url=(request.data.get('poster_url') or '').strip(),
         )
         return Response(MediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
 

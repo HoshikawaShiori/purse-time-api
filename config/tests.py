@@ -1,7 +1,11 @@
 import io
 import json
+from unittest.mock import MagicMock, patch
 
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import override_settings
 from PIL import Image
 from rest_framework.test import APITestCase
@@ -320,6 +324,7 @@ class PurseTimeApiTests(APITestCase):
         self.assertEqual(data['width'], 64)
         self.assertEqual(data['height'], 48)
         self.assertEqual(data['kind'], 'image')
+        self.assertEqual(data['storageProvider'], 'local-mock')
 
         # Cleanup uploaded file via DELETE
         del_res = self.client.delete(f"/api/media/{data['id']}")
@@ -329,6 +334,119 @@ class PurseTimeApiTests(APITestCase):
         bad = SimpleUploadedFile('evil.exe', b'MZ...', content_type='application/octet-stream')
         bad_res = self.client.post('/api/media/upload', {'file': bad}, format='multipart')
         self.assertEqual(bad_res.status_code, 400)
+
+    def test_media_presign_local_and_s3_plus_complete_and_check_storage(self):
+        self._auth_as('editor@test.local')
+
+        # Local mode gracefully falls back to direct multipart endpoint
+        local_presign = self.client.post(
+            '/api/media/presign',
+            {
+                'fileName': 'campaign-film.mp4',
+                'contentType': 'video/mp4',
+                'sizeBytes': 5 * 1024 * 1024,
+            },
+            format='json',
+        )
+        self.assertEqual(local_presign.status_code, 200)
+        self.assertEqual(local_presign.json()['mode'], 'direct')
+        self.assertEqual(local_presign.json()['uploadUrl'], '/api/media/upload')
+
+        # Oversized font (>10 MB) is rejected before signing
+        oversized = self.client.post(
+            '/api/media/presign',
+            {
+                'fileName': 'brand.woff2',
+                'sizeBytes': 12 * 1024 * 1024,
+                'kind': 'font',
+            },
+            format='json',
+        )
+        self.assertEqual(oversized.status_code, 400)
+
+        # S3 mode issues a presigned PUT URL with exact Content-Type & Cache-Control headers
+        fake_client = MagicMock()
+        fake_client.generate_presigned_url.return_value = (
+            'https://purse-time-media.s3.us-east-1.amazonaws.com/uploads/fonts/brand.woff2?X-Amz-Signature=abc'
+        )
+        s3_storages = {
+            'default': {
+                'BACKEND': 'storages.backends.s3.S3Storage',
+                'OPTIONS': {
+                    'bucket_name': 'purse-time-media',
+                    'region_name': 'us-east-1',
+                    'custom_domain': 'media.pursetime.example.com',
+                    'location': '',
+                    'signature_version': 's3v4',
+                    'object_parameters': {
+                        'CacheControl': 'public, max-age=31536000, immutable',
+                    },
+                },
+            },
+            'staticfiles': {
+                'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+            },
+        }
+        with (
+            override_settings(STORAGE_BACKEND='s3', STORAGES=s3_storages),
+            patch('apps.media_library.storage.create_s3_client', return_value=fake_client),
+            patch(
+                'apps.media_library.storage.build_public_media_url',
+                side_effect=lambda key, request=None: f'https://media.pursetime.example.com/{key}',
+            ),
+        ):
+            s3_presign = self.client.post(
+                '/api/media/presign',
+                {
+                    'fileName': 'brand-serif.woff2',
+                    'sizeBytes': 85_000,
+                    'kind': 'font',
+                },
+                format='json',
+            )
+            self.assertEqual(s3_presign.status_code, 200)
+            body = s3_presign.json()
+            self.assertEqual(body['mode'], 'presigned')
+            self.assertEqual(body['method'], 'PUT')
+            self.assertEqual(body['headers']['Content-Type'], 'font/woff2')
+            self.assertEqual(body['headers']['Cache-Control'], 'public, max-age=31536000, immutable')
+            self.assertTrue(body['cdnKey'].startswith('uploads/fonts/brand-serif-'))
+            self.assertTrue(body['publicUrl'].startswith('https://media.pursetime.example.com/uploads/fonts/'))
+
+        # Complete flow verifies object exists and blocks invalid paths
+        bad_complete = self.client.post(
+            '/api/media/complete',
+            {'cdnKey': '../secrets.txt', 'fileName': 'secrets.txt'},
+            format='json',
+        )
+        self.assertEqual(bad_complete.status_code, 400)
+
+        saved_key = default_storage.save('uploads/videos/sample-clip.mp4', ContentFile(b'fake-mp4-bytes'))
+        try:
+            complete = self.client.post(
+                '/api/media/complete',
+                {
+                    'cdnKey': saved_key,
+                    'fileName': 'sample-clip.mp4',
+                    'alt': 'Showroom campaign clip',
+                },
+                format='json',
+            )
+            self.assertEqual(complete.status_code, 201)
+            asset_data = complete.json()
+            self.assertEqual(asset_data['kind'], 'video')
+            self.assertEqual(asset_data['mimeType'], 'video/mp4')
+            self.assertEqual(asset_data['cdnKey'], saved_key)
+            self.client.delete(f"/api/media/{asset_data['id']}")
+        finally:
+            if default_storage.exists(saved_key):
+                default_storage.delete(saved_key)
+
+        # Management command probe runs cleanly
+        out = io.StringIO()
+        call_command('check_storage', stdout=out)
+        self.assertIn('Write OK:', out.getvalue())
+        self.assertIn('Cleanup OK:', out.getvalue())
 
     def test_strawberry_graphql_products_and_single_product(self):
         query = """

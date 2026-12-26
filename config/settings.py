@@ -110,27 +110,50 @@ USE_I18N = True
 USE_TZ = True
 
 
-# Static & Media Storage (Local dev or pluggable S3 / Cloudflare R2 CDN)
+# Static & Media Storage (Local dev or AWS S3 / S3-compatible CDN)
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
 
 STORAGE_BACKEND = os.getenv('STORAGE_BACKEND', 'local').strip().lower()
+STORAGE_PRESIGN_EXPIRES_SECONDS = int(os.getenv('STORAGE_PRESIGN_EXPIRES_SECONDS', '900'))
+
+_raw_s3_custom_domain = os.getenv('AWS_S3_CUSTOM_DOMAIN', '').strip()
+AWS_S3_CUSTOM_DOMAIN = (
+    _raw_s3_custom_domain.removeprefix('https://').removeprefix('http://').rstrip('/')
+    or None
+)
+_s3_endpoint_url = os.getenv('AWS_S3_ENDPOINT_URL', '').strip() or None
+_s3_region_default = 'auto' if _s3_endpoint_url else 'us-east-1'
+_s3_querystring_auth = os.getenv('AWS_QUERYSTRING_AUTH', 'false').strip().lower() in ('1', 'true', 'yes')
+_s3_cache_control = os.getenv(
+    'AWS_S3_OBJECT_CACHE_CONTROL',
+    'public, max-age=31536000, immutable',
+).strip()
+
 if STORAGE_BACKEND == 's3':
     STORAGES = {
         'default': {
             'BACKEND': 'storages.backends.s3.S3Storage',
             'OPTIONS': {
-                'bucket_name': os.getenv('AWS_STORAGE_BUCKET_NAME', ''),
-                'endpoint_url': os.getenv('AWS_S3_ENDPOINT_URL') or None,
-                'region_name': os.getenv('AWS_S3_REGION_NAME', 'auto'),
-                'access_key': os.getenv('AWS_ACCESS_KEY_ID', ''),
-                'secret_key': os.getenv('AWS_SECRET_ACCESS_KEY', ''),
-                'custom_domain': os.getenv('AWS_S3_CUSTOM_DOMAIN') or None,
+                'bucket_name': os.getenv('AWS_STORAGE_BUCKET_NAME', '').strip(),
+                'endpoint_url': _s3_endpoint_url,
+                'region_name': os.getenv('AWS_S3_REGION_NAME', _s3_region_default).strip(),
+                'access_key': os.getenv('AWS_ACCESS_KEY_ID', '').strip() or None,
+                'secret_key': os.getenv('AWS_SECRET_ACCESS_KEY', '').strip() or None,
+                'custom_domain': AWS_S3_CUSTOM_DOMAIN,
+                'location': os.getenv('AWS_S3_LOCATION', '').strip('/'),
+                'url_protocol': os.getenv('AWS_S3_URL_PROTOCOL', 'https:').strip(),
+                'signature_version': 's3v4',
                 'default_acl': None,
-                'querystring_auth': False,
+                'file_overwrite': False,
+                'querystring_auth': _s3_querystring_auth,
+                'object_parameters': {
+                    'CacheControl': _s3_cache_control,
+                },
             },
         },
         'staticfiles': {

@@ -7,7 +7,7 @@ Django 6 + Django REST Framework + Strawberry GraphQL backend for the Purse TIME
 - **Authentication & RBAC**: JWT (`djangorestframework-simplejwt`) with `admin`, `editor`, and `viewer` roles
 - **REST API**: `/api/*` with automatic `camelCase` JSON rendering/parsing & OpenAPI Swagger UI (`/api/docs/`)
 - **GraphQL**: Strawberry GraphQL at `/graphql` (`products`, `product`, `page`, `globalElements`, `siteSettings`)
-- **Media & Font Uploads**: Local `MEDIA_ROOT` in dev or S3 / Cloudflare R2 via `django-storages` (`STORAGE_BACKEND=s3`)
+- **Media & Font Uploads**: Local `MEDIA_ROOT` in dev or AWS S3 (+ optional CloudFront CDN) via `django-storages` (`STORAGE_BACKEND=s3`)
 
 ## Local Setup
 
@@ -27,15 +27,73 @@ python manage.py runserver 8000
 - **Editor** (content/catalog/media): `editor@pursetime.example.com` / `editor1234`
 - **Viewer** (read-only): `viewer@pursetime.example.com` / `viewer1234`
 
+## AWS S3 Media Storage Setup
+
+1. **Create an S3 bucket** (e.g. `purse-time-media`) with **ACLs disabled (Bucket owner enforced)** — the API never sends object ACLs (`default_acl=None`).
+2. **Public delivery (choose one):**
+   - **Recommended — CloudFront CDN:** Keep S3 "Block all public access" **ON**, attach a CloudFront distribution using Origin Access Control (OAC), and set `AWS_S3_CUSTOM_DOMAIN=media.yourdomain.com` (or your `*.cloudfront.net` domain).
+   - **Direct public S3 bucket:** Allow public `s3:GetObject` on `arn:aws:s3:::purse-time-media/uploads/*` and leave `AWS_S3_CUSTOM_DOMAIN` blank.
+3. **Configure bucket CORS** (required for `@font-face` custom fonts, `<video>` seeking, and direct browser presigned uploads):
+   ```json
+   [
+     {
+       "AllowedOrigins": [
+         "https://your-storefront-domain.com",
+         "https://your-admin-domain.com",
+         "http://localhost:5173"
+       ],
+       "AllowedMethods": ["GET", "HEAD", "PUT"],
+       "AllowedHeaders": ["*"],
+       "ExposeHeaders": ["ETag", "Content-Length", "Accept-Ranges", "Content-Range"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+4. **IAM least-privilege policy** (attach to your API IAM user or EC2/ECS/App Runner role):
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:::purse-time-media/uploads/*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["s3:ListBucket"],
+         "Resource": "arn:aws:s3:::purse-time-media",
+         "Condition": {
+           "StringLike": { "s3:prefix": ["uploads/*"] }
+         }
+       }
+     ]
+   }
+   ```
+5. **Configure `.env` and verify:**
+   ```env
+   STORAGE_BACKEND=s3
+   AWS_STORAGE_BUCKET_NAME=purse-time-media
+   AWS_S3_REGION_NAME=us-east-1
+   AWS_ACCESS_KEY_ID=<key>
+   AWS_SECRET_ACCESS_KEY=<secret>
+   AWS_S3_CUSTOM_DOMAIN=media.yourdomain.com
+   ```
+   ```powershell
+   python manage.py check_storage --verify-http
+   ```
+
 ## Key Endpoints
 - Health: `GET http://127.0.0.1:8000/api/health`
 - Swagger Docs: `http://127.0.0.1:8000/api/docs/`
 - GraphQL / GraphiQL: `http://127.0.0.1:8000/graphql`
 - Auth: `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/me`
+- Media Uploads: `POST /api/media/upload` (multipart), `POST /api/media/presign` + `POST /api/media/complete` (direct-to-S3 for large videos/assets)
 
 ## Verification
 
 ```powershell
 python manage.py check
+python manage.py check_storage
 python manage.py test
 ```
