@@ -307,6 +307,13 @@ class PurseTimeApiTests(APITestCase):
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()['status'], 'replied')
 
+    @override_settings(
+        STORAGE_BACKEND='local',
+        STORAGES={
+            'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+            'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+        },
+    )
     def test_media_upload_image_and_reject_invalid_extension(self):
         self._auth_as('editor@test.local')
         buf = io.BytesIO()
@@ -335,6 +342,13 @@ class PurseTimeApiTests(APITestCase):
         bad_res = self.client.post('/api/media/upload', {'file': bad}, format='multipart')
         self.assertEqual(bad_res.status_code, 400)
 
+    @override_settings(
+        STORAGE_BACKEND='local',
+        STORAGES={
+            'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+            'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+        },
+    )
     def test_media_presign_local_and_s3_plus_complete_and_check_storage(self):
         self._auth_as('editor@test.local')
 

@@ -90,6 +90,40 @@ python manage.py runserver 8000
 - Auth: `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/me`
 - Media Uploads: `POST /api/media/upload` (multipart), `POST /api/media/presign` + `POST /api/media/complete` (direct-to-S3 for large videos/assets)
 
+## Production Deployment
+
+This repo is ready to deploy on **Render** (`render.yaml`), **Railway / Heroku / Fly.io** (`Procfile` or `Dockerfile`), or **AWS ECS / App Runner** (`Dockerfile`):
+
+- **WSGI Server:** Gunicorn configured via [gunicorn.conf.py](gunicorn.conf.py) (`WEB_CONCURRENCY`, `GUNICORN_THREADS`, `GUNICORN_TIMEOUT`).
+- **Static Files:** WhiteNoise (`CompressedManifestStaticFilesStorage`) serves Django Admin and Swagger static assets directly with no extra Nginx/S3 static setup.
+- **Security Hardening (`DJANGO_DEBUG=false`):** Enforces a non-default `DJANGO_SECRET_KEY`, `SECURE_SSL_REDIRECT` (with `/api/health` exempted for load balancers), HSTS (`31536000`), secure cookies, `X-Frame-Options: DENY`, and `CSRF_TRUSTED_ORIGINS`.
+- **Health Check:** `GET /api/health` verifies PostgreSQL connectivity (`SELECT 1`), returning `200` or `503`.
+
+### Required Production Environment Variables
+```env
+DJANGO_DEBUG=false
+DJANGO_SECRET_KEY=<generate-a-64-char-random-secret>
+DJANGO_ALLOWED_HOSTS=api.yourdomain.com
+PUBLIC_API_BASE_URL=https://api.yourdomain.com
+CORS_ALLOWED_ORIGINS=https://yourdomain.com,https://your-site.pages.dev
+CORS_ALLOWED_ORIGIN_REGEXES=^https://.*\.pages\.dev$
+DATABASE_URL=postgresql://...
+DATABASE_SSL_REQUIRE=true
+STORAGE_BACKEND=s3
+AWS_STORAGE_BUCKET_NAME=arn:aws:s3:ap-northeast-1:<account>:accesspoint/<ap-name>
+AWS_S3_REGION_NAME=ap-northeast-1
+AWS_S3_CUSTOM_DOMAIN=<bucket>.s3.ap-northeast-1.amazonaws.com
+AWS_ACCESS_KEY_ID=<key>
+AWS_SECRET_ACCESS_KEY=<secret>
+```
+
+### Deploy Check
+```powershell
+python manage.py check --deploy
+python manage.py collectstatic --noinput
+python manage.py check_storage --verify-http
+```
+
 ## Verification
 
 ```powershell

@@ -3,24 +3,40 @@ from datetime import timedelta
 from pathlib import Path
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / '.env')
 
-SECRET_KEY = os.getenv(
-    'DJANGO_SECRET_KEY',
-    'django-insecure-change-me-in-production-purse-time-api',
-)
 
-DEBUG = os.getenv('DJANGO_DEBUG', 'true').lower() in ('1', 'true', 'yes')
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ('1', 'true', 'yes', 'on')
 
-ALLOWED_HOSTS = [
-    host.strip()
-    for host in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
-    if host.strip()
-]
+
+def _env_list(name: str, default: str = '') -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(',') if item.strip()]
+
+
+DEBUG = _env_bool('DJANGO_DEBUG', default=True)
+
+_DEFAULT_DEV_SECRET = 'django-insecure-change-me-in-production-purse-time-api'
+SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', _DEFAULT_DEV_SECRET).strip()
+if not DEBUG and (
+    not SECRET_KEY
+    or SECRET_KEY.startswith('django-insecure-')
+    or SECRET_KEY.startswith('replace-with-')
+    or SECRET_KEY.startswith('dev-')
+):
+    raise ImproperlyConfigured(
+        'DJANGO_SECRET_KEY must be set to a strong, unique secret when DJANGO_DEBUG=false.'
+    )
+
+ALLOWED_HOSTS = _env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1')
 
 PUBLIC_API_BASE_URL = os.getenv('PUBLIC_API_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
 SHOWROOM_INQUIRY_EMAIL = os.getenv('SHOWROOM_INQUIRY_EMAIL', 'showroom@pursetime.example.com')
@@ -54,6 +70,7 @@ AUTH_USER_MODEL = 'accounts.User'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -91,8 +108,9 @@ DATABASE_URL = os.getenv(
 DATABASES = {
     'default': dj_database_url.parse(
         DATABASE_URL,
-        conn_max_age=600,
+        conn_max_age=int(os.getenv('DATABASE_CONN_MAX_AGE', '600')),
         conn_health_checks=True,
+        ssl_require=_env_bool('DATABASE_SSL_REQUIRE', default=False),
     )
 }
 
@@ -113,6 +131,11 @@ USE_TZ = True
 # Static & Media Storage (Local dev or AWS S3 / S3-compatible CDN)
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
+STATICFILES_BACKEND = (
+    'django.contrib.staticfiles.storage.StaticFilesStorage'
+    if DEBUG
+    else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+)
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
@@ -128,7 +151,7 @@ AWS_S3_CUSTOM_DOMAIN = (
 )
 _s3_endpoint_url = os.getenv('AWS_S3_ENDPOINT_URL', '').strip() or None
 _s3_region_default = 'auto' if _s3_endpoint_url else 'us-east-1'
-_s3_querystring_auth = os.getenv('AWS_QUERYSTRING_AUTH', 'false').strip().lower() in ('1', 'true', 'yes')
+_s3_querystring_auth = _env_bool('AWS_QUERYSTRING_AUTH', default=False)
 _s3_cache_control = os.getenv(
     'AWS_S3_OBJECT_CACHE_CONTROL',
     'public, max-age=31536000, immutable',
@@ -157,7 +180,7 @@ if STORAGE_BACKEND == 's3':
             },
         },
         'staticfiles': {
-            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+            'BACKEND': STATICFILES_BACKEND,
         },
     }
 else:
@@ -166,21 +189,40 @@ else:
             'BACKEND': 'django.core.files.storage.FileSystemStorage',
         },
         'staticfiles': {
-            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+            'BACKEND': STATICFILES_BACKEND,
         },
     }
 
 
-# CORS (separate storefront & admin SPA origins)
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        'CORS_ALLOWED_ORIGINS',
-        'http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173',
-    ).split(',')
-    if origin.strip()
-]
+# CORS & CSRF (separate storefront & admin SPA origins + optional regex e.g. *.pages.dev)
+CORS_ALLOWED_ORIGINS = _env_list(
+    'CORS_ALLOWED_ORIGINS',
+    'http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173',
+)
+CORS_ALLOWED_ORIGIN_REGEXES = _env_list('CORS_ALLOWED_ORIGIN_REGEXES', '')
 CORS_ALLOW_CREDENTIALS = True
+
+_default_csrf_origins = list(CORS_ALLOWED_ORIGINS)
+if PUBLIC_API_BASE_URL.startswith(('https://', 'http://')) and PUBLIC_API_BASE_URL not in _default_csrf_origins:
+    _default_csrf_origins.append(PUBLIC_API_BASE_URL)
+CSRF_TRUSTED_ORIGINS = _env_list('CSRF_TRUSTED_ORIGINS', ','.join(_default_csrf_origins))
+
+
+# Production HTTPS & Security Headers (active when DJANGO_DEBUG=false)
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+USE_X_FORWARDED_HOST = _env_bool('USE_X_FORWARDED_HOST', default=not DEBUG)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+X_FRAME_OPTIONS = 'DENY'
+
+if not DEBUG:
+    SECURE_SSL_REDIRECT = _env_bool('DJANGO_SECURE_SSL_REDIRECT', default=True)
+    SECURE_REDIRECT_EXEMPT = [r'^api/health/?$']
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(os.getenv('DJANGO_SECURE_HSTS_SECONDS', '31536000'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool('DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS', default=True)
+    SECURE_HSTS_PRELOAD = _env_bool('DJANGO_SECURE_HSTS_PRELOAD', default=True)
 
 
 # Preserve nested JSONB frontend keys verbatim inside camelCase renderer/parser
@@ -197,6 +239,7 @@ JSONB_PASSTHROUGH_FIELDS = (
     'data',
     'gallery',
     'matched_params',
+    'headers',
 )
 
 
@@ -250,9 +293,44 @@ SPECTACULAR_SETTINGS = {
 }
 
 
-# Email
+# Email (console in dev; SMTP via env in production)
 EMAIL_BACKEND = os.getenv(
     'DJANGO_EMAIL_BACKEND',
     'django.core.mail.backends.console.EmailBackend',
 )
+EMAIL_HOST = os.getenv('EMAIL_HOST', '')
+EMAIL_PORT = int(os.getenv('EMAIL_PORT', '587'))
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_TLS = _env_bool('EMAIL_USE_TLS', default=True)
 DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', 'noreply@pursetime.example.com')
+
+
+# Structured stdout logging for container / PaaS deployments
+LOG_LEVEL = os.getenv('DJANGO_LOG_LEVEL', 'INFO').upper()
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'standard': {
+            'format': '[%(asctime)s] %(levelname)s %(name)s: %(message)s',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'standard',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': LOG_LEVEL,
+    },
+    'loggers': {
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+    },
+}
