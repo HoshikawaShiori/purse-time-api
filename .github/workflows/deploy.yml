@@ -84,6 +84,7 @@ jobs:
           PARAMS=$(jq -n '{
             commands: [
               "set -euo pipefail",
+              "export HOME=/root",
               "git config --global --add safe.directory /opt/purse-time-api",
               "cd /opt/purse-time-api",
               "git fetch origin main",
