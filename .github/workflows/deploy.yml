@@ -92,7 +92,7 @@ jobs:
               "echo \"Building Docker image at $(git rev-parse --short HEAD)...\"",
               "docker build -t purse-time-api:latest /opt/purse-time-api",
               "echo \"Applying database migrations...\"",
-              "docker run --rm --network host --env-file /opt/purse-time-api/.env.prod purse-time-api:latest python manage.py migrate --noinput",
+              "docker run --rm --network host --env-file /opt/purse-time-api/.env.prod --entrypoint python purse-time-api:latest manage.py migrate --noinput",
               "echo \"Restarting purse-time-api container...\"",
               "docker rm -f purse-time-api 2>/dev/null || true",
               "docker run -d --name purse-time-api --restart unless-stopped --network host --env-file /opt/purse-time-api/.env.prod purse-time-api:latest",
