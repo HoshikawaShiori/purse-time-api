@@ -209,7 +209,10 @@ CSRF_TRUSTED_ORIGINS = _env_list('CSRF_TRUSTED_ORIGINS', ','.join(_default_csrf_
 
 
 # Production HTTPS & Security Headers (active when DJANGO_DEBUG=false)
-SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_PROXY_SSL_HEADER = (
+    os.getenv('DJANGO_PROXY_SSL_HEADER', 'HTTP_X_FORWARDED_PROTO').strip(),
+    'https',
+)
 USE_X_FORWARDED_HOST = _env_bool('USE_X_FORWARDED_HOST', default=not DEBUG)
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = 'same-origin'
