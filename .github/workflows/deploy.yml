@@ -13,6 +13,9 @@ permissions:
   id-token: write
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
 concurrency:
   group: purse-time-api-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
