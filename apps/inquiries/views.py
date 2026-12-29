@@ -10,6 +10,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsViewerOrAbove, ViewerReadEditorWrite
+from apps.analytics.crm import dispatch_crm_event_async
 from apps.inquiries.models import Inquiry
 from apps.inquiries.serializers import AdminInquirySerializer, PublicInquiryCreateSerializer
 
@@ -45,18 +46,43 @@ class InquiryListCreateView(APIView):
 
         try:
             recipient = getattr(settings, 'SHOWROOM_INQUIRY_EMAIL', 'showroom@pursetime.example.com')
-            subject = f'[Purse TIME] New Inquiry {inquiry.reference_id}'
-            if inquiry.piece_name:
-                subject += f' — {inquiry.piece_name}'
+            safe_ref = inquiry.reference_id.replace('\r', ' ').replace('\n', ' ')
+            safe_piece = (inquiry.piece_name or '').replace('\r', ' ').replace('\n', ' ')
+            subject = f'[Purse TIME] New Inquiry {safe_ref}'
+            if safe_piece:
+                subject += f' — {safe_piece}'
             body = (
-                f'Reference: {inquiry.reference_id}\n'
+                f'Reference: {safe_ref}\n'
                 f'From: {inquiry.name} <{inquiry.email}>\n'
-                f'Piece: {inquiry.piece_name or "General showroom inquiry"}\n\n'
+                f'Piece: {safe_piece or "General showroom inquiry"}\n\n'
                 f'{inquiry.message}\n'
             )
             send_mail(subject, body, None, [recipient], fail_silently=True)
         except Exception:
             logger.warning('Failed to send inquiry notification email for %s', inquiry.reference_id)
+
+        dispatch_crm_event_async(
+            'generate_lead',
+            {
+                'event': 'generate_lead',
+                'referenceId': inquiry.reference_id,
+                'timestamp': inquiry.received_at.isoformat(),
+                'lead': {
+                    'name': inquiry.name,
+                    'email': inquiry.email,
+                    'message': inquiry.message,
+                },
+                'item': (
+                    {
+                        'id': inquiry.piece_id,
+                        'slug': inquiry.piece_slug,
+                        'name': inquiry.piece_name,
+                    }
+                    if inquiry.piece_id or inquiry.piece_name
+                    else None
+                ),
+            },
+        )
 
         return Response(
             {

@@ -6,6 +6,7 @@ from django.views.decorators.csrf import csrf_exempt
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from strawberry.django.views import GraphQLView
 
+from apps.accounts.permissions import IsViewerOrAbove
 from apps.catalog.views import ProductListCreateView
 from apps.cms.urls import (
     element_urlpatterns,
@@ -29,9 +30,22 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     re_path(r'^api/health/?$', health_check, name='api-health'),
     path('api-auth/', include('rest_framework.urls')),
-    # OpenAPI schema & interactive Swagger docs
-    path('api/schema/', SpectacularAPIView.as_view(), name='api-schema'),
-    path('api/docs/', SpectacularSwaggerView.as_view(url_name='api-schema'), name='api-docs'),
+    # OpenAPI schema & interactive Swagger docs (restricted to authenticated staff in production)
+    path(
+        'api/schema/',
+        SpectacularAPIView.as_view(
+            permission_classes=[] if settings.EXPOSE_API_DOCS else [IsViewerOrAbove]
+        ),
+        name='api-schema',
+    ),
+    path(
+        'api/docs/',
+        SpectacularSwaggerView.as_view(
+            url_name='api-schema',
+            permission_classes=[] if settings.EXPOSE_API_DOCS else [IsViewerOrAbove],
+        ),
+        name='api-docs',
+    ),
     # Strawberry GraphQL endpoint (matches VITE_GRAPHQL_ENDPOINT)
     re_path(
         r'^graphql/?$',

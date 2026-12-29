@@ -189,6 +189,11 @@ class PageElementsView(APIView):
                 {'detail': 'Expected a JSON array of page element instances.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if len(raw_items) > 100:
+            return Response(
+                {'detail': 'A page cannot exceed 100 element instances.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         page.elements.all().delete()
         created_instances: list[PageElement] = []

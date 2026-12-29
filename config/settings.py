@@ -70,6 +70,7 @@ AUTH_USER_MODEL = 'accounts.User'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'config.middleware.SecurityHeadersMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -140,6 +141,8 @@ STATICFILES_BACKEND = (
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
+DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
+EXPOSE_API_DOCS = _env_bool('EXPOSE_API_DOCS', default=DEBUG)
 
 STORAGE_BACKEND = os.getenv('STORAGE_BACKEND', 'local').strip().lower()
 STORAGE_PRESIGN_EXPIRES_SECONDS = int(os.getenv('STORAGE_PRESIGN_EXPIRES_SECONDS', '900'))
@@ -215,8 +218,12 @@ SECURE_PROXY_SSL_HEADER = (
 )
 USE_X_FORWARDED_HOST = _env_bool('USE_X_FORWARDED_HOST', default=not DEBUG)
 SECURE_CONTENT_TYPE_NOSNIFF = True
-SECURE_REFERRER_POLICY = 'same-origin'
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
 X_FRAME_OPTIONS = 'DENY'
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
 
 if not DEBUG:
     SECURE_SSL_REDIRECT = _env_bool('DJANGO_SECURE_SSL_REDIRECT', default=True)
@@ -235,6 +242,8 @@ JSONB_PASSTHROUGH_FIELDS = (
     'seo_metadata',
     'overrides',
     'custom_scripts',
+    'tracking',
+    'properties',
     'data_source',
     'default_config',
     'configuration_schema',
@@ -270,7 +279,15 @@ REST_FRAMEWORK = {
         'ignore_fields': JSONB_PASSTHROUGH_FIELDS,
     },
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
     'DEFAULT_THROTTLE_RATES': {
+        'anon': '300/minute',
+        'user': '600/minute',
+        'auth_login': '10/minute',
+        'auth_refresh': '30/minute',
         'inquiries': '15/hour',
         'track': '120/minute',
     },

@@ -2,6 +2,7 @@ import io
 import json
 from unittest.mock import MagicMock, patch
 
+from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -17,6 +18,7 @@ from apps.cms.models import GlobalElement, Page, PageStatus
 
 class PurseTimeApiTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.admin_user = User.objects.create_user(
             email='admin@test.local',
             password='password123',

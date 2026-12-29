@@ -1,4 +1,5 @@
 import os
+import re
 
 from django.core.files.storage import default_storage
 from django.shortcuts import get_object_or_404
@@ -28,6 +29,76 @@ MAX_BYTES_BY_KIND = {
     MediaKind.VIDEO: 100 * 1024 * 1024,
     MediaKind.FONT: 10 * 1024 * 1024,
 }
+
+UNSAFE_SVG_PATTERNS = re.compile(
+    r'<\s*(?:script|foreignobject|iframe|object|embed|applet)\b'
+    r'|<!\s*(?:entity|doctype)\b'
+    r'|\bon[a-z]+\s*='
+    r'|(?:javascript|vbscript|data\s*:\s*text/html)\s*:',
+    re.IGNORECASE,
+)
+
+
+def _validate_uploaded_binary(uploaded, kind: str) -> tuple[int | None, int | None, str | None]:
+    """Validate file signatures / magic bytes and block active XSS payloads inside SVG uploads."""
+    ext = os.path.splitext((uploaded.name or '').lower())[1]
+    uploaded.seek(0)
+    header = uploaded.read(64)
+    uploaded.seek(0)
+
+    if kind == MediaKind.IMAGE:
+        if ext == '.svg':
+            raw = uploaded.read()
+            uploaded.seek(0)
+            try:
+                text = raw.decode('utf-8')
+            except UnicodeDecodeError:
+                return None, None, 'Invalid SVG file encoding (UTF-8 required).'
+            if '<svg' not in text.lower():
+                return None, None, 'File does not appear to be a valid SVG document.'
+            if UNSAFE_SVG_PATTERNS.search(text):
+                return (
+                    None,
+                    None,
+                    'SVG contains disallowed active content (scripts, event handlers, or entity declarations).',
+                )
+            return None, None, None
+
+        try:
+            with Image.open(uploaded) as img:
+                img.verify()
+            uploaded.seek(0)
+            with Image.open(uploaded) as img:
+                width, height = img.size
+            uploaded.seek(0)
+            return width, height, None
+        except Exception:
+            uploaded.seek(0)
+            return None, None, 'Uploaded file is not a valid image.'
+
+    if kind == MediaKind.FONT:
+        valid_magic = (
+            header.startswith(b'wOF2')
+            or header.startswith(b'wOFF')
+            or header.startswith(b'\x00\x01\x00\x00')
+            or header.startswith(b'OTTO')
+            or header.startswith(b'true')
+        )
+        if not valid_magic:
+            return None, None, 'Uploaded file does not match a valid WOFF2/WOFF/TTF/OTF font signature.'
+        return None, None, None
+
+    if kind == MediaKind.VIDEO:
+        valid_video = (
+            b'ftyp' in header[:24]
+            or header.startswith(b'\x1a\x45\xdf\xa3')
+            or header.startswith(b'OggS')
+        )
+        if not valid_video:
+            return None, None, 'Uploaded file does not match a valid MP4/MOV/WebM/OGG video container.'
+        return None, None, None
+
+    return None, None, 'Unsupported media kind.'
 
 
 def _detect_kind(file_name: str, content_type: str, requested_kind: str | None) -> str | None:
@@ -111,16 +182,12 @@ class MediaUploadView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        width = None
-        height = None
-        if kind == MediaKind.IMAGE and not uploaded.name.lower().endswith('.svg'):
-            try:
-                uploaded.seek(0)
-                with Image.open(uploaded) as img:
-                    width, height = img.size
-                uploaded.seek(0)
-            except Exception:
-                uploaded.seek(0)
+        width, height, validation_error = _validate_uploaded_binary(uploaded, kind)
+        if validation_error:
+            return Response(
+                {'detail': validation_error},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         resolved_ctype = resolve_content_type(uploaded.name, raw_ctype)
         uploaded.content_type = resolved_ctype

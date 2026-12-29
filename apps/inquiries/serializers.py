@@ -35,12 +35,12 @@ class AdminInquirySerializer(serializers.ModelSerializer):
 
 
 class PublicInquiryCreateSerializer(serializers.Serializer):
-    piece_id = serializers.CharField(required=False, allow_blank=True, default='')
-    piece_slug = serializers.CharField(required=False, allow_blank=True, default='')
-    piece_name = serializers.CharField(required=False, allow_blank=True, default='')
+    piece_id = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
+    piece_slug = serializers.CharField(max_length=160, required=False, allow_blank=True, default='')
+    piece_name = serializers.CharField(max_length=240, required=False, allow_blank=True, default='')
     name = serializers.CharField(max_length=160)
-    email = serializers.EmailField()
-    message = serializers.CharField(required=False, allow_blank=True, default='')
+    email = serializers.EmailField(max_length=254)
+    message = serializers.CharField(max_length=5000, required=False, allow_blank=True, default='')
 
     def create(self, validated_data):
         piece_id = (validated_data.get('piece_id') or '').strip()

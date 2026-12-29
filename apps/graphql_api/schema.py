@@ -1,6 +1,13 @@
 from typing import Optional
 
+from django.conf import settings
 import strawberry
+from strawberry.extensions import (
+    DisableIntrospection,
+    MaxAliasesLimiter,
+    MaxTokensLimiter,
+    QueryDepthLimiter,
+)
 from strawberry.scalars import JSON
 
 from apps.catalog.models import Product
@@ -8,7 +15,7 @@ from apps.catalog.queries import filter_and_sort_products
 from apps.cms.models import GlobalElement, PageStatus
 from apps.cms.views import _resolve_page_by_identifier
 from apps.site_config.models import SiteSettingsRecord
-from apps.site_config.views import DEFAULT_SITE_SETTINGS
+from apps.site_config.views import DEFAULT_SITE_SETTINGS, sanitize_public_site_settings
 
 
 @strawberry.type
@@ -250,7 +257,15 @@ class Query:
             key='default',
             defaults={'data': DEFAULT_SITE_SETTINGS},
         )
-        return record.data
+        return sanitize_public_site_settings(record.data, include_private=False)
 
 
-schema = strawberry.Schema(query=Query)
+_schema_extensions = [
+    QueryDepthLimiter(max_depth=8),
+    MaxAliasesLimiter(max_alias_count=15),
+    MaxTokensLimiter(max_token_count=1000),
+]
+if not settings.DEBUG:
+    _schema_extensions.append(DisableIntrospection())
+
+schema = strawberry.Schema(query=Query, extensions=_schema_extensions)

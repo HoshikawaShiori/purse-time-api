@@ -76,7 +76,7 @@ def filter_and_sort_products(
     if featured_only is True:
         qs = qs.filter(featured=True)
 
-    search = (params.get('search') or params.get('q') or '').strip()
+    search = (params.get('search') or params.get('q') or '').strip()[:200]
     if search:
         qs = qs.filter(
             Q(full_name__icontains=search)
@@ -122,14 +122,15 @@ def filter_and_sort_products(
 
     limit = _to_int(params.get('limit'))
     if limit and limit > 0:
-        qs = qs[:limit]
+        qs = qs[: min(limit, 200)]
 
     items = list(qs)
 
     page = _to_int(params.get('page'))
     page_size = _to_int(params.get('page_size') or params.get('pageSize'))
     if page and page > 0 and page_size and page_size > 0:
-        start = (page - 1) * page_size
-        items = items[start : start + page_size]
+        capped_page_size = min(page_size, 200)
+        start = (page - 1) * capped_page_size
+        items = items[start : start + capped_page_size]
 
     return items
